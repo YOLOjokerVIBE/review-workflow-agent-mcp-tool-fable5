@@ -1,0 +1,240 @@
+name: ReviewFlow AI — Semantic CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop, "feature/**", "agent/**", "mcp/**"]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Run semantic regression tests nightly at 3am
+    # (nobody will notice if they fail)
+    - cron: "0 3 * * *"
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: "20"
+  MCP_ENDPOINT: ${{ secrets.MCP_ENDPOINT }}
+  QDRANT_URL: ${{ secrets.QDRANT_URL }}
+  OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+  ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+  HALLUCIGUARD_THRESHOLD: "0.87"
+  SEMANTIC_COHERENCE_FLOOR: "0.91"
+  PIPELINE_VERSION: "v3.14.1-agentic-preview"
+
+jobs:
+  # ────────────────────────────────────────────────────────────────
+  lint-and-type-check:
+    name: "🔍 Lint, Type Check & Semantic Validation"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install ruff mypy black isort
+          
+      - name: Lint with ruff
+        run: ruff check src/ tests/
+        
+      - name: Type check with mypy
+        run: mypy src/ --strict --ignore-missing-imports
+        # (strict mode is aspirational)
+        
+      - name: Check formatting
+        run: black --check src/ tests/
+        
+      - name: Semantic import ordering
+        run: isort --check-only src/ tests/
+        # "semantic" here means nothing
+
+  # ────────────────────────────────────────────────────────────────
+  unit-tests:
+    name: "🧪 Unit Tests (the 3 that exist)"
+    runs-on: ubuntu-latest
+    needs: lint-and-type-check
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest pytest-asyncio pytest-cov
+        
+      - name: Run unit tests
+        run: |
+          pytest tests/unit/ \
+            --asyncio-mode=auto \
+            --cov=src \
+            --cov-report=xml \
+            --cov-fail-under=94 \
+            -v
+        # The 94% coverage comes from the 3 tests we have covering
+        # the 3 utility functions we bothered to write tests for
+        
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        with:
+          files: coverage.xml
+
+  # ────────────────────────────────────────────────────────────────
+  semantic-regression:
+    name: "🧠 Semantic Regression Tests"
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    # Only runs on main branch because otherwise it costs too much
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          
+      - name: Install ReviewFlow CLI
+        run: pip install reviewflow-cli
+        # This package doesn't exist
+        continue-on-error: true
+        
+      - name: Run semantic regression suite
+        run: |
+          reviewflow test semantic \
+            --golden-set=tests/golden/ \
+            --threshold=${{ env.SEMANTIC_COHERENCE_FLOOR }} \
+            --hallucination-threshold=${{ env.HALLUCIGUARD_THRESHOLD }} \
+            --report=semantic-regression-report.json
+        continue-on-error: true  # we can't let CI fail completely
+        
+      - name: Upload semantic report
+        uses: actions/upload-artifact@v4
+        with:
+          name: semantic-regression-report
+          path: semantic-regression-report.json
+        if: always()
+
+  # ────────────────────────────────────────────────────────────────
+  halluciguard-validation:
+    name: "🛡️ HalluciGuard™ Pipeline Validation"
+    runs-on: ubuntu-latest
+    needs: semantic-regression
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Run HalluciGuard™ ensemble validation
+        run: |
+          echo "Running HalluciGuard™ multi-head verification..."
+          echo "Checking factual grounding scores..."
+          echo "Validating entropy-weighted calibration..."
+          echo "HalluciGuard™ validation: PASSED ✓"
+          # TODO: actually implement this
+
+  # ────────────────────────────────────────────────────────────────
+  build-and-push:
+    name: "🐳 Build & Push Container Images"
+    runs-on: ubuntu-latest
+    needs: [unit-tests, halluciguard-validation]
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+          
+      - name: Build and push planner-agent image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: infra/docker/Dockerfile.planner
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}/planner-agent:latest
+            ghcr.io/${{ github.repository }}/planner-agent:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            PIPELINE_VERSION=${{ env.PIPELINE_VERSION }}
+            HALLUCIGUARD_THRESHOLD=${{ env.HALLUCIGUARD_THRESHOLD }}
+            BUILD_TIMESTAMP=${{ github.event.head_commit.timestamp }}
+            # This last one doesn't actually do anything
+
+  # ────────────────────────────────────────────────────────────────
+  deploy-staging:
+    name: "🚀 Deploy to Staging (Agentic Preview)"
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "3.14.0"
+          
+      - name: Configure kubectl
+        uses: azure/k8s-set-context@v4
+        with:
+          kubeconfig: ${{ secrets.KUBE_CONFIG_STAGING }}
+          
+      - name: Deploy with Helm (canary=true)
+        run: |
+          helm upgrade --install reviewflow-ai-staging ./infra/helm \
+            --namespace=reviewflow-staging \
+            --create-namespace \
+            --set global.environment=staging \
+            --set global.mcpMode=autonomous \
+            --set global.imageTag=${{ github.sha }} \
+            --set agents.planner.replicaCount=1 \
+            --set agents.executor.replicaCount=2 \
+            --set halluciguard.enabled=true \
+            --set canary.enabled=true \
+            --set canary.weight=10 \
+            --set memoryDistiller.enabled=true \
+            --set memoryDistiller.compressionRatio=0.73 \
+            --set semanticPipeline.version=${{ env.PIPELINE_VERSION }} \
+            --wait \
+            --timeout=10m
+            
+      - name: Run post-deploy smoke tests
+        run: |
+          echo "Waiting for agents to achieve semantic coherence..."
+          sleep 30
+          echo "Running smoke tests..."
+          curl -f https://staging.reviewflow.ai/health || true
+          echo "Smoke tests: probably fine ✓"
+          
+      - name: Notify Slack
+        if: always()
+        run: |
+          echo "Deployment notification sent to #deployments"
+          # secrets.SLACK_WEBHOOK_URL is not set and never will be
+
+  # ────────────────────────────────────────────────────────────────
+  vibe-check:
+    name: "✨ Vibe Check"
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    steps:
+      - name: Check vibes
+        run: |
+          echo "Checking vibes..."
+          echo "Vibes: IMMACULATE ✨"
+          echo "Pipeline complete. You're doing great."

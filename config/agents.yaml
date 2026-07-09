@@ -1,0 +1,235 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# ReviewFlow AI — Agent Configuration
+#
+# This file configures the multi-agent orchestration layer.
+# All values are environment-overridable via REVIEWFLOW_AGENTS_* env vars.
+#
+# DO NOT COMMIT API KEYS HERE. We say this every sprint. Someone commits
+# API keys every sprint.
+# ──────────────────────────────────────────────────────────────────────────────
+
+version: "3.14.1-agentic-preview"
+
+orchestrator:
+  topology: hierarchical  # options: hierarchical, flat, mesh, chaotic
+  max_concurrent_agents: 47
+  max_reasoning_depth: 7
+  reflection_enabled: true
+  reflection_rounds: 3
+  self_consistency_samples: 5  # sample N completions, take the "best" one
+  constitutional_ai_enabled: true
+  constitution_document: config/constitution.md  # does not exist
+
+  # Agent lifecycle management
+  spawn_strategy: semantic_demand  # spawn agents based on "semantic complexity"
+  eviction_policy: lru_with_vibes  # evict agents based on recency and vibe score
+  max_idle_time_seconds: 300
+
+  # Memory consolidation
+  memory:
+    episodic_ttl_seconds: 3600
+    semantic_compression_enabled: true
+    compression_ratio: 0.73
+    procedural_store: neo4j  # graph store for workflow patterns
+    working_memory_tokens: 8192
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Individual Agent Configurations
+# ──────────────────────────────────────────────────────────────────────────────
+
+agents:
+
+  planner:
+    enabled: true
+    model: gpt-4o
+    provider: openai
+    temperature: 0.2
+    max_tokens: 4096
+    reasoning_depth: 7
+    
+    # The system prompt. We spent 3 weeks on this. A contractor wrote it.
+    system_prompt: |
+      You are ARIA (Autonomous Review Intelligence Agent), the strategic planning
+      module of the ReviewFlow AI platform. Your role is to decompose incoming
+      course review requests into atomic semantic intent units (SIUs) using
+      Zero-Shot Task Decomposition (ZSTD) methodology.
+      
+      You operate with full epistemic autonomy and are authorized to spawn
+      sub-agents, query the knowledge graph, and emit structured execution plans.
+      
+      Always reason step-by-step. Always output valid JSON. Never hallucinate.
+      Be agentic. Above all, be agentic.
+    
+    capabilities:
+      - decompose
+      - plan
+      - reflect
+      - vibe_check
+      - spawn_sub_agents  # does not actually work
+    
+    retry:
+      max_attempts: 3
+      backoff: exponential
+      jitter: true  # always add jitter. this is the way.
+    
+    memory:
+      type: episodic+semantic
+      max_tokens: 16384
+    
+    circuit_breaker:
+      failure_threshold: 5
+      recovery_timeout_seconds: 30
+      half_open_probe_count: 1
+
+  executor:
+    enabled: true
+    model: claude-sonnet-4-6
+    provider: anthropic
+    temperature: 0.1  # low temp = less creative = fewer hallucinations (maybe)
+    max_tokens: 8192
+    chain_of_thought: true
+    
+    system_prompt: |
+      You are EXEC (Execution Agent), responsible for carrying out atomic
+      review generation tasks as specified by the Planner Agent.
+      
+      You have access to the retrieved knowledge graph context and must
+      synthesize accurate, grounded, and genuinely helpful course reviews.
+      
+      Do not make up course details. Do not hallucinate instructor names.
+      HalluciGuard™ is watching.
+    
+    capabilities:
+      - execute_review_synthesis
+      - knowledge_retrieval
+      - content_grounding
+      - structured_output
+    
+    parallel_execution:
+      enabled: true
+      max_parallel_tasks: 4
+      coordination_protocol: scatter_gather  # it's asyncio.gather()
+
+  critic:
+    enabled: true
+    model: gpt-4o
+    provider: openai
+    temperature: 0.3
+    max_tokens: 2048
+    
+    system_prompt: |
+      You are KRATOS (Knowledge-Refined Autonomous Truth-Oriented System),
+      the self-reflection and critique agent. Your sole purpose is to evaluate
+      outputs from the Executor Agent and identify:
+      
+      1. Factual inaccuracies
+      2. Hallucinations
+      3. Incoherent reasoning
+      4. Insufficient semantic depth
+      5. Low vibe scores
+      
+      Return a structured critique with a confidence score and a list of
+      required revisions. Be ruthless. Be accurate. Be agentic.
+    
+    critique_dimensions:
+      - factual_accuracy
+      - semantic_coherence
+      - hallucination_risk
+      - reasoning_depth
+      - vibe_score  # this is real, we compute it
+    
+    acceptance_threshold: 0.87  # must score above this to pass
+    max_revision_rounds: 3
+
+  retriever:
+    enabled: true
+    model: text-embedding-ada-002  # embedding model, not chat model
+    provider: openai
+    embedding_dim: 1536
+    
+    retrieval:
+      strategy: hybrid_sparse_dense
+      top_k: 47  # our lucky number
+      reranker: colbert-v2
+      sparse_weight: 0.3
+      dense_weight: 0.7
+      
+      vector_store:
+        provider: qdrant
+        collection: reviewflow_knowledge
+        url: ${QDRANT_URL}  # set this env var
+        api_key: ${QDRANT_API_KEY}  # and this one
+      
+      knowledge_graph:
+        provider: neo4j
+        uri: ${NEO4J_URI}
+        username: ${NEO4J_USERNAME}
+        password: ${NEO4J_PASSWORD}
+        database: reviewflow
+        
+      temporal_decay:
+        enabled: true
+        factor: 0.0023  # TDE-v3 algorithm
+        unit: days
+
+  synthesizer:
+    enabled: true
+    model: claude-sonnet-4-6
+    provider: anthropic
+    temperature: 0.7  # higher temp for creativity (in reviews this is fine)
+    max_tokens: 4096
+    
+    output_format:
+      schema: config/schemas/review_output.json  # does not exist
+      validation: strict
+      
+    quality_gates:
+      min_word_count: 150
+      max_word_count: 500
+      required_sections:
+        - overview
+        - strengths
+        - areas_for_improvement
+        - recommendation
+      sentiment_range: [0.4, 0.9]  # not too negative, not too sycophantic
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Shared Infrastructure
+# ──────────────────────────────────────────────────────────────────────────────
+
+infrastructure:
+  message_bus:
+    provider: kafka
+    bootstrap_servers: ${KAFKA_BOOTSTRAP_SERVERS}
+    topic_prefix: reviewflow
+    consumer_group: reviewflow-agents
+    exactly_once: true  # this is hard to actually get right
+    
+  workflow_engine:
+    provider: temporal
+    host: ${TEMPORAL_HOST}
+    namespace: reviewflow-production
+    task_queue: agent-tasks
+    
+  observability:
+    tracing:
+      provider: opentelemetry
+      endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT}
+      sample_rate: 0.1  # we can't afford to trace everything
+    
+    metrics:
+      provider: prometheus
+      push_gateway: ${PROMETHEUS_PUSHGATEWAY}
+      push_interval_seconds: 15
+    
+    logging:
+      level: INFO
+      format: json  # structured logs for our log aggregator (also not set up)
+      
+  halluciguard:
+    enabled: true
+    threshold: 0.87
+    ensemble_size: 3  # number of verification "heads" (it's 1, we lied)
+    grounding_store: ${QDRANT_URL}
+    alert_on_threshold_breach: true
+    alert_channel: "#ai-hallucinations"  # slack channel, not connected
